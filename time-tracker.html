@@ -278,6 +278,8 @@
     flex-direction: column;
     gap: 2px;
     user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
   }
   .tl-row {
     display: grid;
@@ -1225,7 +1227,7 @@
     <div class="emoji-modal-sub">탭하면 열 때마다 랜덤으로 등장해요</div>
     <div class="emoji-grid" id="emojiGrid"></div>
     <div class="emoji-add-row">
-      <input class="emoji-input" id="emojiInput" placeholder="이모지 입력" maxlength="4">
+      <input class="emoji-input" id="emojiInput" placeholder="이모지 입력" maxlength="16">
       <button class="emoji-add-btn" id="emojiAddBtn">추가</button>
     </div>
     <button class="emoji-modal-close" id="emojiModalClose">닫기</button>
@@ -1835,7 +1837,10 @@ let dragEnd = null;
 let isDragging = false;
 let pendingDragRange = [];
 let longPressTimer = null;
-let longPressReady = false;  // 1초 꾹 누름 완료 여부
+let longPressReady = false;  // 꾹 누름 완료 여부
+const LONG_PRESS_MS = 800;
+const TOUCH_SLOP = 10;       // 꾹 누르는 동안 손가락이 이만큼(px)은 흔들려도 괜찮아요
+let touchStartXY = null;
 
 function slotIndex(h, s) { return h * SLOTS_PER_HOUR + s; }
 function indexToHS(idx) { return { h: Math.floor(idx / SLOTS_PER_HOUR), s: idx % SLOTS_PER_HOUR }; }
@@ -1900,10 +1905,13 @@ function onDragEnd(e) {
 }
 
 function onTouchStart(e) {
+  if (e.touches.length > 1) return;   // 두 손가락(확대 등)은 무시
   const touch = e.touches[0];
   const pos = getSlotFromPoint(touch.clientX, touch.clientY);
   if (!pos) return;
 
+  clearTimeout(longPressTimer);
+  touchStartXY = { x: touch.clientX, y: touch.clientY };
   longPressReady = false;
   longPressTimer = setTimeout(() => {
     // 0.8초 꾹 누름 완료 → 드래그 모드 진입
@@ -1916,12 +1924,19 @@ function onTouchStart(e) {
     if (el) el.classList.add('longpress-ready');
     // 스크롤 잠금
     activeDragGrid().style.touchAction = 'none';
-  }, 800);
+    if (navigator.vibrate) { try { navigator.vibrate(15); } catch (_) {} }
+  }, LONG_PRESS_MS);
+}
+function movedBeyondSlop(touch, start) {
+  if (!start) return true;
+  return Math.abs(touch.clientX - start.x) > TOUCH_SLOP || Math.abs(touch.clientY - start.y) > TOUCH_SLOP;
 }
 function onTouchMove(e) {
   if (!longPressReady || !dragStart) {
-    // 롱프레스 전에 움직이면 타이머 취소
-    if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
+    // 롱프레스 전에 크게 움직이면(스크롤) 타이머 취소. 살짝 흔들리는 건 괜찮아요
+    if (longPressTimer && movedBeyondSlop(e.touches[0], touchStartXY)) {
+      clearTimeout(longPressTimer); longPressTimer = null;
+    }
     return;
   }
   e.preventDefault();
@@ -1940,10 +1955,13 @@ function onTouchEnd(e) {
   activeDragGrid().querySelectorAll('.tl-slot.longpress-ready').forEach(el => el.classList.remove('longpress-ready'));
   activeDragGrid().style.touchAction = '';
 
-  if (longPressReady && isDragging && dragEnd) {
+  // 꾹 눌렀다 떼면: 드래그했으면 그 범위, 안 움직였으면 그 한 칸으로 시트 열기
+  if (longPressReady && dragStart && dragEnd) {
+    if (e.cancelable) e.preventDefault();   // 뒤따르는 클릭이 시트 버튼을 누르지 않게
     openDragSheet();
   }
   longPressReady = false;
+  touchStartXY = null;
   clearDragHighlight();
   dragStart = null;
   dragEnd = null;
@@ -2337,7 +2355,7 @@ function renderEmojiGrid() {
   const grid = document.getElementById('emojiGrid');
   grid.innerHTML = state.emojis.map((em, i) => `
     <div class="emoji-chip">
-      <span>${em}</span>
+      <span>${esc(em)}</span>
       <span class="emoji-chip-del" data-i="${i}">✕</span>
     </div>
   `).join('');
@@ -2392,6 +2410,41 @@ function getNextHourToInput(dateStr) {
   return allFilled ? Math.min(lastFilledHour + 1, 23) : lastFilledHour;
 }
 
+/* 꾹 누를 때 휴대폰 기본 메뉴가 떠서 터치가 끊기지 않게 */
+['tlGrid','tlGridDualPlan','planTlGrid'].forEach(id => {
+  document.getElementById(id).addEventListener('contextmenu', e => e.preventDefault());
+});
+/* 터치가 중간에 끊기면(전화, 알림 등) 드래그 상태 정리 */
+window.addEventListener('touchcancel', () => {
+  clearTimeout(longPressTimer); longPressTimer = null;
+  clearTimeout(planLongPressTimer); planLongPressTimer = null;
+  longPressReady = false; planLongPressReady = false;
+  dragStart = dragEnd = null; isDragging = false;
+  planDragStart = planDragEnd = null; planIsDragging = false;
+  clearDragHighlight(); clearPlanDragHighlight();
+  document.querySelectorAll('.tl-slot.longpress-ready').forEach(el => el.classList.remove('longpress-ready'));
+  ['tlGrid','tlGridDualPlan','planTlGrid'].forEach(id => { document.getElementById(id).style.touchAction = ''; });
+});
+
+/* 앱을 켜둔 채 자정이 지나면, 다시 열었을 때 오늘 날짜로 */
+let lastSeenToday = '';
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  const today = todayStr();
+  if (today === lastSeenToday) return;
+  const wasOnToday = state.selectedDate === lastSeenToday;
+  lastSeenToday = today;
+  if (wasOnToday) {
+    const now = new Date();
+    state.calYear = now.getFullYear();
+    state.calMonth = now.getMonth();
+    selectDate(today);
+  } else {
+    renderCalendar();   // 오늘 표시만 갱신
+  }
+  renderReport();
+});
+
 function init() {
   load();
   document.getElementById('headerEmoji').textContent = state.emojis[Math.floor(Math.random() * state.emojis.length)] || '✨';
@@ -2402,6 +2455,7 @@ function init() {
   renderColorPicker();
   renderCatManageList();
   const today = todayStr();
+  lastSeenToday = today;
   selectDate(today);
   state.selectedHour = getNextHourToInput(today);
   renderTimeline();
@@ -2701,7 +2755,7 @@ document.getElementById('planEraseBtn').addEventListener('click', () => {
 
 /* 계획 타임라인 드래그 */
 let planDragStart = null, planDragEnd = null, planIsDragging = false;
-let planPendingRange = [], planLongPressTimer = null, planLongPressReady = false;
+let planPendingRange = [], planLongPressTimer = null, planLongPressReady = false, planTouchStartXY = null;
 
 function setupPlanDrag() {
   const grid = document.getElementById('planTlGrid');
@@ -2743,9 +2797,12 @@ function onPlanDragEnd(e) {
   planDragStart = null; planDragEnd = null; planIsDragging = false;
 }
 function onPlanTouchStart(e) {
+  if (e.touches.length > 1) return;
   const touch = e.touches[0];
   const pos = getPlanSlotFromPoint(touch.clientX, touch.clientY);
   if (!pos) return;
+  clearTimeout(planLongPressTimer);
+  planTouchStartXY = { x: touch.clientX, y: touch.clientY };
   planLongPressReady = false;
   planLongPressTimer = setTimeout(() => {
     planLongPressReady = true;
@@ -2753,11 +2810,14 @@ function onPlanTouchStart(e) {
     const el = document.querySelector(`#planTlGrid .tl-slot[data-hour="${pos.h}"][data-slot="${pos.s}"]`);
     if (el) el.classList.add('longpress-ready');
     document.getElementById('planTlGrid').style.touchAction = 'none';
-  }, 1000);
+    if (navigator.vibrate) { try { navigator.vibrate(15); } catch (_) {} }
+  }, LONG_PRESS_MS);
 }
 function onPlanTouchMove(e) {
   if (!planLongPressReady || !planDragStart) {
-    if (planLongPressTimer) { clearTimeout(planLongPressTimer); planLongPressTimer = null; }
+    if (planLongPressTimer && movedBeyondSlop(e.touches[0], planTouchStartXY)) {
+      clearTimeout(planLongPressTimer); planLongPressTimer = null;
+    }
     return;
   }
   e.preventDefault();
@@ -2772,8 +2832,12 @@ function onPlanTouchEnd(e) {
   clearTimeout(planLongPressTimer); planLongPressTimer = null;
   document.querySelectorAll('#planTlGrid .tl-slot.longpress-ready').forEach(el => el.classList.remove('longpress-ready'));
   document.getElementById('planTlGrid').style.touchAction = '';
-  if (planLongPressReady && planIsDragging && planDragEnd) openPlanDragSheet();
+  if (planLongPressReady && planDragStart && planDragEnd) {
+    if (e.cancelable) e.preventDefault();
+    openPlanDragSheet();
+  }
   planLongPressReady = false;
+  planTouchStartXY = null;
   clearPlanDragHighlight();
   planDragStart = null; planDragEnd = null; planIsDragging = false;
 }
