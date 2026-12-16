@@ -1313,7 +1313,23 @@ let state = {
 };
 
 /* ── 스토리지 키 v2 (기존 logs 데이터와 분리) ── */
+// 저장이 실패해도(저장 공간 부족 등) 화면 동작이 멈추지 않게 하고, 실패했다고 알려줘요
+let saveWarned = false;
 function save() {
+  try {
+    saveRaw();
+    saveWarned = false;
+    return true;
+  } catch (e) {
+    console.warn('저장 실패:', e);
+    if (!saveWarned) {
+      saveWarned = true;
+      setTimeout(() => showToast('⚠️ 저장 공간이 부족해서 저장하지 못했어요'), 0);
+    }
+    return false;
+  }
+}
+function saveRaw() {
   localStorage.setItem('dayTracker_v2', JSON.stringify({
     categories: state.categories,
     timeline: state.timeline,
