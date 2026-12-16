@@ -1315,19 +1315,17 @@ let state = {
 };
 
 /* ── 스토리지 키 v2 (기존 logs 데이터와 분리) ── */
-// 저장이 실패해도(저장 공간 부족 등) 화면 동작이 멈추지 않게 하고, 실패했다고 알려줘요
-let saveWarned = false;
+// 저장이 실패해도(저장 공간 부족 등) 화면 동작이 멈추지 않게 하고, 실패할 때마다 알려줘요
 function save() {
   try {
     saveRaw();
-    saveWarned = false;
     return true;
   } catch (e) {
     console.warn('저장 실패:', e);
-    if (!saveWarned) {
-      saveWarned = true;
-      setTimeout(() => showToast('⚠️ 저장 공간이 부족해서 저장하지 못했어요'), 0);
-    }
+    const full = e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22);
+    const msg = full ? '⚠️ 저장 공간이 부족해서 저장하지 못했어요' : '⚠️ 저장하지 못했어요. 앱을 다시 열어주세요';
+    // 바로 뒤에 뜨는 '저장됨' 알림보다 이 경고가 보이게
+    setTimeout(() => showToast(msg), 0);
     return false;
   }
 }
@@ -1342,26 +1340,29 @@ function saveRaw() {
   }));
 }
 function load() {
-  let hadSavedCats = false;
+  let raw = null, broken = false;
+  try { raw = localStorage.getItem('dayTracker_v2'); } catch(e) {}
   try {
-    const d = JSON.parse(localStorage.getItem('dayTracker_v2') || '{}');
-    hadSavedCats = Array.isArray(d.categories) && d.categories.length > 0;
+    const d = JSON.parse(raw || '{}') || {};
     if (Array.isArray(d.categories)) state.categories = d.categories;
     if (d.timeline && typeof d.timeline === 'object') state.timeline = d.timeline;
     if (d.planTimeline && typeof d.planTimeline === 'object') state.planTimeline = d.planTimeline;
     if (d.memos && typeof d.memos === 'object') state.memos = d.memos;
     if (Array.isArray(d.emojis) && d.emojis.length) state.emojis = d.emojis;
     if (d.goals && typeof d.goals === 'object') state.goals = d.goals;
-  } catch(e) {}
-  // 저장된 카테고리 목록이 없을 땐 기록을 건드리지 않음 (기본 카테고리로 기록이 지워지지 않게)
-  if (normalizeData(hadSavedCats)) save();
+  } catch(e) {
+    // 저장된 내용이 깨져서 읽을 수 없을 때: 덮어쓰기 전에 원본을 따로 보관해 둬요
+    console.warn('저장된 기록을 읽지 못했어요:', e);
+    try { if (raw) { localStorage.setItem('dayTracker_v2_backup_' + Date.now(), raw); broken = true; } } catch(e2) {}
+  }
+  if (normalizeData() || broken) save();
 }
 
 /* ── 저장 데이터 정리 (같은 키 dayTracker_v2 유지, 기존 기록 보존) ──
    - 카테고리 id를 숫자로 통일 (문자열 "123" → 123)
-   - 이미 삭제된 카테고리를 가리키는 기록/계획/목표 정리
+   - 카테고리에 없는 id를 가리키는 칸은 지우지 않고 빈칸처럼 다뤄요 (기록이 사라지지 않게)
    반환값: 바뀐 게 있으면 true */
-function normalizeData(cleanOrphans = true) {
+function normalizeData() {
   let changed = false;
   const toId = v => (typeof v === 'string' && v.trim() !== '' && !isNaN(v)) ? Number(v) : v;
 
@@ -1378,12 +1379,11 @@ function normalizeData(cleanOrphans = true) {
     }
     seen.add(String(id));
     const name = (typeof c.name === 'string' && c.name.trim()) ? c.name : '이름 없음';
-    const color = (typeof c.color === 'string' && c.color) ? c.color : COLORS[cats.length % COLORS.length];
+    const color = (typeof c.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(c.color)) ? c.color : COLORS[cats.length % COLORS.length];
     if (name !== c.name || color !== c.color) changed = true;
     cats.push({ ...c, id, name, color });
   });
   state.categories = cats;
-  const valid = new Set(cats.map(c => String(c.id)));
 
   const cleanTl = tlAll => {
     Object.keys(tlAll || {}).forEach(date => {
@@ -1391,7 +1391,6 @@ function normalizeData(cleanOrphans = true) {
       if (!day || typeof day !== 'object') { delete tlAll[date]; changed = true; return; }
       Object.keys(day).forEach(key => {
         const v = toId(day[key]);
-        if (cleanOrphans && !valid.has(String(v))) { delete day[key]; changed = true; return; }
         if (v !== day[key]) { day[key] = v; changed = true; }
       });
       if (Object.keys(day).length === 0) { delete tlAll[date]; changed = true; }
@@ -1404,7 +1403,8 @@ function normalizeData(cleanOrphans = true) {
   ['day','week','month'].forEach(u => {
     if (!state.goals[u] || typeof state.goals[u] !== 'object') { state.goals[u] = {}; changed = true; }
     Object.keys(state.goals[u]).forEach(id => {
-      if (cleanOrphans && !valid.has(String(id))) { delete state.goals[u][id]; changed = true; }
+      const g = Number(state.goals[u][id]);
+      if (!isFinite(g) || g < 0) { delete state.goals[u][id]; changed = true; }
     });
   });
   return changed;
@@ -1438,6 +1438,9 @@ function getCat(id) {
   if (id === undefined || id === null) return undefined;
   return state.categories.find(c => String(c.id) === String(id));
 }
+// 지금 있는 카테고리를 가리키는 칸만 '채워진 칸'으로 봐요 (삭제된 카테고리 칸은 빈칸 취급)
+function hasCat(tl, key) { return !!(tl && getCat(tl[key])); }
+function validVals(tl) { return Object.values(tl || {}).filter(id => getCat(id)); }
 // 버튼 data-catid(문자열) → 실제 카테고리 id
 function catIdOf(el) { return getCat(el.dataset.catid)?.id; }
 // 카테고리 이름 등 사용자가 입력한 글자를 HTML에 안전하게 넣기
@@ -1493,7 +1496,7 @@ function renderCalendar() {
     if (key === today) el.classList.add('today');
     if (key === state.selectedDate) el.classList.add('selected');
     const tl = state.timeline[key] || {};
-    if (Object.keys(tl).length > 0) el.classList.add('has-data');
+    if (validVals(tl).length > 0) el.classList.add('has-data');
     if (state.memos[key]?.trim()) el.classList.add('has-memo');
     el.addEventListener('click', () => selectDate(key));
     grid.appendChild(el);
@@ -1510,6 +1513,7 @@ function renderCalendar() {
 
 /* ── 날짜 선택 ── */
 function selectDate(ds) {
+  flushMemo(false);
   state.selectedDate = ds;
   state.selectedHour = null;
   document.getElementById('dateLabel').textContent = fmtDateLabel(ds);
@@ -1531,7 +1535,7 @@ function selectDate(ds) {
 function renderBars() {
   const tl = state.timeline[state.selectedDate] || {};
   const totals = {};
-  Object.values(tl).forEach(catId => {
+  validVals(tl).forEach(catId => {
     totals[catId] = (totals[catId] || 0) + 1;
   });
   const totalMin = Object.values(totals).reduce((a,b) => a+b, 0) * SLOT_MIN;
@@ -1711,7 +1715,7 @@ function renderTimeline() {
 
   // 범례
   const totals = {};
-  Object.values(tl).forEach(catId => { totals[catId] = (totals[catId] || 0) + 1; });
+  validVals(tl).forEach(catId => { totals[catId] = (totals[catId] || 0) + 1; });
   const active = state.categories.filter(c => totals[c.id]);
   document.getElementById('tlLegend').innerHTML = active.map(c => `
     <div class="legend-item">
@@ -1767,7 +1771,7 @@ function fillSlot(hour, catId) {
   // 빈 슬롯 찾기
   let targetSlot = null;
   for (let s = 0; s < SLOTS_PER_HOUR; s++) {
-    if (!tl[tlKey(hour, s)]) { targetSlot = s; break; }
+    if (!hasCat(tl, tlKey(hour, s))) { targetSlot = s; break; }
   }
 
   if (targetSlot !== null) {
@@ -1785,15 +1789,14 @@ function fillSlot(hour, catId) {
     // 4칸 꽉 참 → 다음 시간대로 자동 이동 후 채움
     const nextHour = hour + 1;
     if (nextHour >= 24) { showToast('23시까지만 기록할 수 있어요'); return; }
-    state.selectedHour = nextHour;
-    if (!state.timeline[state.selectedDate]) state.timeline[state.selectedDate] = {};
     const nextTl = state.timeline[state.selectedDate];
     let nextSlot = null;
     for (let s = 0; s < SLOTS_PER_HOUR; s++) {
-      if (!nextTl[tlKey(nextHour, s)]) { nextSlot = s; break; }
+      if (!hasCat(nextTl, tlKey(nextHour, s))) { nextSlot = s; break; }
     }
     if (nextSlot !== null) {
       nextTl[tlKey(nextHour, nextSlot)] = catId;
+      state.selectedHour = nextHour;
       save();
       renderTimeline();
       renderSelectedPanel();
@@ -1816,7 +1819,7 @@ document.getElementById('eraseBtn').addEventListener('click', () => {
   if (!tl) { showToast('기록이 없어요'); return; }
   for (let s = SLOTS_PER_HOUR - 1; s >= 0; s--) {
     const key = tlKey(h, s);
-    if (tl[key]) {
+    if (hasCat(tl, key)) {
       delete tl[key];
       save();
       renderTimeline();
@@ -1905,7 +1908,10 @@ function onDragEnd(e) {
 }
 
 function onTouchStart(e) {
-  if (e.touches.length > 1) return;   // 두 손가락(확대 등)은 무시
+  if (e.touches.length > 1) {   // 두 손가락(확대 등)이면 꾹 누르기 취소
+    if (!longPressReady) { clearTimeout(longPressTimer); longPressTimer = null; }
+    return;
+  }
   const touch = e.touches[0];
   const pos = getSlotFromPoint(touch.clientX, touch.clientY);
   if (!pos) return;
@@ -1934,7 +1940,8 @@ function movedBeyondSlop(touch, start) {
 function onTouchMove(e) {
   if (!longPressReady || !dragStart) {
     // 롱프레스 전에 크게 움직이면(스크롤) 타이머 취소. 살짝 흔들리는 건 괜찮아요
-    if (longPressTimer && movedBeyondSlop(e.touches[0], touchStartXY)) {
+    // 브라우저가 이미 스크롤을 시작했으면(!cancelable) 꾹 누르기 취소
+    if (longPressTimer && (!e.cancelable || movedBeyondSlop(e.touches[0], touchStartXY))) {
       clearTimeout(longPressTimer); longPressTimer = null;
     }
     return;
@@ -2236,17 +2243,25 @@ document.getElementById('nextMonth').addEventListener('click', () => {
 
 /* ── 메모 ── */
 let memoTimer;
+let pendingMemo = null;   // 아직 저장 안 된 메모 {date, val}
 document.getElementById('memoArea').addEventListener('input', e => {
   clearTimeout(memoTimer);
-  const memoDate = state.selectedDate;   // 입력한 날짜에 저장 (저장 전에 날짜를 바꿔도 섞이지 않게)
-  const memoVal = e.target.value;
-  memoTimer = setTimeout(() => {
-    state.memos[memoDate] = memoVal;
-    save();
-    renderCalendar();
-    showToast('저장됨 ✓');
-  }, 800);
+  // 입력한 날짜에 저장 (저장 전에 날짜를 바꿔도 섞이지 않게)
+  pendingMemo = { date: state.selectedDate, val: e.target.value };
+  memoTimer = setTimeout(() => flushMemo(true), 800);
 });
+// 기다리던 메모를 바로 저장 (날짜를 바꾸거나 앱을 닫을 때도 메모가 사라지지 않게)
+function flushMemo(showSaved) {
+  clearTimeout(memoTimer);
+  if (!pendingMemo) return;
+  const { date, val } = pendingMemo;
+  pendingMemo = null;
+  state.memos[date] = val;
+  const ok = save();
+  renderCalendar();
+  if (showSaved && ok) showToast('저장됨 ✓');
+}
+window.addEventListener('pagehide', () => flushMemo(false));
 
 /* ── 리포트 ── */
 let reportPeriod = 'week';
@@ -2294,7 +2309,7 @@ function renderReport() {
   let grandTotal = 0;
   dates.forEach(dk => {
     const tl = state.timeline[dk] || {};
-    Object.values(tl).forEach(catId => {
+    validVals(tl).forEach(catId => {
       totals[catId] = (totals[catId] || 0) + 1;
       grandTotal++;
     });
@@ -2401,12 +2416,12 @@ function getNextHourToInput(dateStr) {
   let lastFilledHour = -1;
   for (let h = 0; h < 24; h++) {
     for (let s = 0; s < SLOTS_PER_HOUR; s++) {
-      if (tl[tlKey(h, s)]) lastFilledHour = h;
+      if (hasCat(tl, tlKey(h, s))) lastFilledHour = h;
     }
   }
   if (lastFilledHour === -1) return 0; // 아무 기록 없으면 0시
   // 마지막 시간대가 다 채워졌는지 확인
-  const allFilled = [0,1,2,3].every(s => tl[tlKey(lastFilledHour, s)]);
+  const allFilled = [0,1,2,3].every(s => hasCat(tl, tlKey(lastFilledHour, s)));
   return allFilled ? Math.min(lastFilledHour + 1, 23) : lastFilledHour;
 }
 
@@ -2429,7 +2444,7 @@ window.addEventListener('touchcancel', () => {
 /* 앱을 켜둔 채 자정이 지나면, 다시 열었을 때 오늘 날짜로 */
 let lastSeenToday = '';
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') return;
+  if (document.visibilityState !== 'visible') { flushMemo(false); return; }
   const today = todayStr();
   if (today === lastSeenToday) return;
   const wasOnToday = state.selectedDate === lastSeenToday;
@@ -2441,6 +2456,7 @@ document.addEventListener('visibilitychange', () => {
     selectDate(today);
   } else {
     renderCalendar();   // 오늘 표시만 갱신
+    if (planMode === 'plan') renderPlanAchieve();
   }
   renderReport();
 });
@@ -2563,7 +2579,7 @@ function getPlanAchieveData() {
   const actualMin = {};
   dates.forEach(dk => {
     const tl = state.timeline[dk] || {};
-    Object.values(tl).forEach(catId => {
+    validVals(tl).forEach(catId => {
       actualMin[catId] = (actualMin[catId] || 0) + SLOT_MIN;
     });
   });
@@ -2702,7 +2718,7 @@ function fillPlanSlot(hour, catId) {
   const tl = state.planTimeline[state.selectedDate];
   let targetSlot = null;
   for (let s = 0; s < SLOTS_PER_HOUR; s++) {
-    if (!tl[tlKey(hour, s)]) { targetSlot = s; break; }
+    if (!hasCat(tl, tlKey(hour, s))) { targetSlot = s; break; }
   }
   if (targetSlot !== null) {
     tl[tlKey(hour, targetSlot)] = catId;
@@ -2714,15 +2730,14 @@ function fillPlanSlot(hour, catId) {
   } else {
     const nextHour = hour + 1;
     if (nextHour >= 24) { showToast('23시까지만 계획할 수 있어요'); return; }
-    planSelectedHour = nextHour;
-    if (!state.planTimeline[state.selectedDate]) state.planTimeline[state.selectedDate] = {};
     const nextTl = state.planTimeline[state.selectedDate];
     let nextSlot = null;
     for (let s = 0; s < SLOTS_PER_HOUR; s++) {
-      if (!nextTl[tlKey(nextHour, s)]) { nextSlot = s; break; }
+      if (!hasCat(nextTl, tlKey(nextHour, s))) { nextSlot = s; break; }
     }
     if (nextSlot !== null) {
       nextTl[tlKey(nextHour, nextSlot)] = catId;
+      planSelectedHour = nextHour;
       save();
       renderPlanTimeline();
       renderPlanSelectedPanel();
@@ -2741,7 +2756,7 @@ document.getElementById('planEraseBtn').addEventListener('click', () => {
   if (!tl) { showToast('계획이 없어요'); return; }
   for (let s = SLOTS_PER_HOUR - 1; s >= 0; s--) {
     const key = tlKey(h, s);
-    if (tl[key]) {
+    if (hasCat(tl, key)) {
       delete tl[key];
       save();
       renderPlanTimeline();
@@ -2797,7 +2812,10 @@ function onPlanDragEnd(e) {
   planDragStart = null; planDragEnd = null; planIsDragging = false;
 }
 function onPlanTouchStart(e) {
-  if (e.touches.length > 1) return;
+  if (e.touches.length > 1) {
+    if (!planLongPressReady) { clearTimeout(planLongPressTimer); planLongPressTimer = null; }
+    return;
+  }
   const touch = e.touches[0];
   const pos = getPlanSlotFromPoint(touch.clientX, touch.clientY);
   if (!pos) return;
@@ -2815,7 +2833,7 @@ function onPlanTouchStart(e) {
 }
 function onPlanTouchMove(e) {
   if (!planLongPressReady || !planDragStart) {
-    if (planLongPressTimer && movedBeyondSlop(e.touches[0], planTouchStartXY)) {
+    if (planLongPressTimer && (!e.cancelable || movedBeyondSlop(e.touches[0], planTouchStartXY))) {
       clearTimeout(planLongPressTimer); planLongPressTimer = null;
     }
     return;
