@@ -520,7 +520,7 @@
     background: var(--bg);
   }
   .cat-list-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
-  .cat-list-name { font-size: 0.8rem; flex: 1; }
+  .cat-list-name { font-size: 0.8rem; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cat-list-actions { display: flex; gap: 4px; }
   .icon-btn {
     background: none;
@@ -671,6 +671,8 @@
     padding: 20px 24px 32px;
     width: 100%;
     max-width: 480px;
+    max-height: 85vh;
+    overflow-y: auto;
     transform: translateY(20px);
     transition: transform 0.2s;
   }
@@ -1033,9 +1035,6 @@
     position: relative;
     z-index: 0;
   }
-    transition: width 0.4s ease;
-    min-width: 2px;
-  }
   .achieve-bar-goal-line {
     position: absolute;
     top: 0; bottom: 0;
@@ -1325,15 +1324,72 @@ function save() {
   }));
 }
 function load() {
+  let hadSavedCats = false;
   try {
     const d = JSON.parse(localStorage.getItem('dayTracker_v2') || '{}');
-    if (d.categories) state.categories = d.categories;
-    if (d.timeline) state.timeline = d.timeline;
-    if (d.planTimeline) state.planTimeline = d.planTimeline;
-    if (d.memos) state.memos = d.memos;
-    if (d.emojis) state.emojis = d.emojis;
-    if (d.goals) state.goals = d.goals;
+    hadSavedCats = Array.isArray(d.categories) && d.categories.length > 0;
+    if (Array.isArray(d.categories)) state.categories = d.categories;
+    if (d.timeline && typeof d.timeline === 'object') state.timeline = d.timeline;
+    if (d.planTimeline && typeof d.planTimeline === 'object') state.planTimeline = d.planTimeline;
+    if (d.memos && typeof d.memos === 'object') state.memos = d.memos;
+    if (Array.isArray(d.emojis) && d.emojis.length) state.emojis = d.emojis;
+    if (d.goals && typeof d.goals === 'object') state.goals = d.goals;
   } catch(e) {}
+  // 저장된 카테고리 목록이 없을 땐 기록을 건드리지 않음 (기본 카테고리로 기록이 지워지지 않게)
+  if (normalizeData(hadSavedCats)) save();
+}
+
+/* ── 저장 데이터 정리 (같은 키 dayTracker_v2 유지, 기존 기록 보존) ──
+   - 카테고리 id를 숫자로 통일 (문자열 "123" → 123)
+   - 이미 삭제된 카테고리를 가리키는 기록/계획/목표 정리
+   반환값: 바뀐 게 있으면 true */
+function normalizeData(cleanOrphans = true) {
+  let changed = false;
+  const toId = v => (typeof v === 'string' && v.trim() !== '' && !isNaN(v)) ? Number(v) : v;
+
+  // 카테고리: 형식이 깨진 항목 제외, id 숫자화, 중복 id 재발급
+  const seen = new Set();
+  const cats = [];
+  (state.categories || []).forEach(c => {
+    if (!c || typeof c !== 'object' || c.id === undefined || c.id === null) { changed = true; return; }
+    let id = toId(c.id);
+    if (id !== c.id) changed = true;
+    if (seen.has(String(id))) {
+      id = Date.now() + cats.length;   // 겹치는 id → 새 id (그 카테고리 기록은 원래 것으로 남음)
+      changed = true;
+    }
+    seen.add(String(id));
+    const name = (typeof c.name === 'string' && c.name.trim()) ? c.name : '이름 없음';
+    const color = (typeof c.color === 'string' && c.color) ? c.color : COLORS[cats.length % COLORS.length];
+    if (name !== c.name || color !== c.color) changed = true;
+    cats.push({ ...c, id, name, color });
+  });
+  state.categories = cats;
+  const valid = new Set(cats.map(c => String(c.id)));
+
+  const cleanTl = tlAll => {
+    Object.keys(tlAll || {}).forEach(date => {
+      const day = tlAll[date];
+      if (!day || typeof day !== 'object') { delete tlAll[date]; changed = true; return; }
+      Object.keys(day).forEach(key => {
+        const v = toId(day[key]);
+        if (cleanOrphans && !valid.has(String(v))) { delete day[key]; changed = true; return; }
+        if (v !== day[key]) { day[key] = v; changed = true; }
+      });
+      if (Object.keys(day).length === 0) { delete tlAll[date]; changed = true; }
+    });
+  };
+  cleanTl(state.timeline);
+  cleanTl(state.planTimeline);
+
+  if (!state.goals || typeof state.goals !== 'object') { state.goals = {}; changed = true; }
+  ['day','week','month'].forEach(u => {
+    if (!state.goals[u] || typeof state.goals[u] !== 'object') { state.goals[u] = {}; changed = true; }
+    Object.keys(state.goals[u]).forEach(id => {
+      if (cleanOrphans && !valid.has(String(id))) { delete state.goals[u][id]; changed = true; }
+    });
+  });
+  return changed;
 }
 
 /* ── 헬퍼 ── */
@@ -1360,7 +1416,33 @@ function fmtDateLabel(ds) {
 function fmtHour(h) {
   return `${String(h).padStart(2,'0')}:00 — ${String(h).padStart(2,'0')}:59`;
 }
-function getCat(id) { return state.categories.find(c => c.id === id); }
+function getCat(id) {
+  if (id === undefined || id === null) return undefined;
+  return state.categories.find(c => String(c.id) === String(id));
+}
+// 버튼 data-catid(문자열) → 실제 카테고리 id
+function catIdOf(el) { return getCat(el.dataset.catid)?.id; }
+// 카테고리 이름 등 사용자가 입력한 글자를 HTML에 안전하게 넣기
+function esc(str) {
+  return String(str ?? '').replace(/[&<>"']/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[ch]));
+}
+// 카테고리 버튼 묶음 (시간대 패널 · 드래그 시트 · 계획 패널 공용)
+function catButtonsHTML() {
+  if (state.categories.length === 0) {
+    return '<div class="empty-state" style="grid-column:1/-1;padding:8px 0">카테고리 관리에서 카테고리를 먼저 추가해주세요</div>';
+  }
+  return state.categories.map(c => `
+    <button class="cat-btn" data-catid="${esc(c.id)}" title="${esc(c.name)}" style="padding-left:14px;">
+      <span style="position:absolute;left:0;top:0;bottom:0;width:3px;background:${esc(c.color)};border-radius:7px 0 0 7px;"></span>
+      ${esc(c.name)}
+    </button>
+  `).join('');
+}
+// 이미 쓰는 색을 피해서 다음 추천 색
+function nextFreeColor() {
+  const used = new Set(state.categories.map(c => c.color));
+  return COLORS.find(c => !used.has(c)) || COLORS[state.categories.length % COLORS.length];
+}
 
 /* ── 달력 ── */
 function renderCalendar() {
@@ -1419,6 +1501,12 @@ function selectDate(ds) {
   renderTimeline();
   renderSelectedPanel();
   renderReport();
+  // 계획 화면을 보고 있을 때 날짜를 바꾸면 계획 화면도 그 날짜로
+  if (planMode === 'plan') {
+    renderPlanAchieve();
+    renderPlanTimeline();
+    renderPlanSelectedPanel();
+  }
 }
 
 /* ── 시간 분포 바 ── */
@@ -1444,7 +1532,7 @@ function renderBars() {
   const maxMin = Math.max(...active.map(c => c.min));
   wrap.innerHTML = active.map(c => `
     <div class="bar-row">
-      <div class="bar-label" title="${c.name}">${c.name}</div>
+      <div class="bar-label" title="${esc(c.name)}">${esc(c.name)}</div>
       <div class="bar-track">
         <div class="bar-fill" style="width:${(c.min/maxMin)*100}%;background:${c.color}"></div>
       </div>
@@ -1457,7 +1545,7 @@ function renderBars() {
   legend.innerHTML = active.map(c => `
     <div class="legend-item">
       <div class="legend-dot" style="background:${c.color}"></div>
-      <span>${c.name}</span>
+      <span>${esc(c.name)}</span>
     </div>
   `).join('');
 }
@@ -1610,7 +1698,7 @@ function renderTimeline() {
   document.getElementById('tlLegend').innerHTML = active.map(c => `
     <div class="legend-item">
       <div class="legend-dot" style="background:${c.color}"></div>
-      <span>${c.name}</span>
+      <span>${esc(c.name)}</span>
     </div>
   `).join('');
 }
@@ -1647,15 +1735,9 @@ function renderSelectedPanel() {
 
   // 카테고리 버튼
   const catGrid = document.getElementById('catGrid');
-  catGrid.innerHTML = state.categories.map(c => `
-    <button class="cat-btn" data-catid="${c.id}"
-      style="--cc:${c.color}; padding-left:14px;">
-      <span style="position:absolute;left:0;top:0;bottom:0;width:3px;background:${c.color};border-radius:7px 0 0 7px;"></span>
-      ${c.name}
-    </button>
-  `).join('');
+  catGrid.innerHTML = catButtonsHTML();
   catGrid.querySelectorAll('.cat-btn').forEach(btn => {
-    btn.addEventListener('click', () => fillSlot(h, Number(btn.dataset.catid)));
+    btn.addEventListener('click', () => { const id = catIdOf(btn); if (id !== undefined) fillSlot(h, id); });
   });
 }
 
@@ -1678,6 +1760,7 @@ function fillSlot(hour, catId) {
     renderSelectedPanel();
     renderBars();
     renderCalendar();
+    renderReport();
     const cat = getCat(catId);
     showToast(`${String(hour).padStart(2,'0')}시 · ${cat?.name} +${SLOT_MIN}m`);
   } else {
@@ -1698,6 +1781,7 @@ function fillSlot(hour, catId) {
       renderSelectedPanel();
       renderBars();
       renderCalendar();
+      renderReport();
       const cat = getCat(catId);
       showToast(`→ ${String(nextHour).padStart(2,'0')}시로 이동 · ${cat?.name} +${SLOT_MIN}m`);
     } else {
@@ -1721,6 +1805,7 @@ document.getElementById('eraseBtn').addEventListener('click', () => {
       renderSelectedPanel();
       renderBars();
       renderCalendar();
+      renderReport();
       showToast(`−${SLOT_MIN}m 삭제됨`);
       return;
     }
@@ -1811,10 +1896,10 @@ function onTouchStart(e) {
     dragEnd = pos;
     isDragging = false;
     // 시각 피드백
-    const el = document.querySelector(`.tl-slot[data-hour="${pos.h}"][data-slot="${pos.s}"]`);
+    const el = activeDragGrid().querySelector(`.tl-slot[data-hour="${pos.h}"][data-slot="${pos.s}"]`);
     if (el) el.classList.add('longpress-ready');
     // 스크롤 잠금
-    document.getElementById('tlGrid').style.touchAction = 'none';
+    activeDragGrid().style.touchAction = 'none';
   }, 800);
 }
 function onTouchMove(e) {
@@ -1836,8 +1921,8 @@ function onTouchMove(e) {
 function onTouchEnd(e) {
   clearTimeout(longPressTimer);
   longPressTimer = null;
-  document.querySelectorAll('.tl-slot.longpress-ready').forEach(el => el.classList.remove('longpress-ready'));
-  document.getElementById('tlGrid').style.touchAction = '';
+  activeDragGrid().querySelectorAll('.tl-slot.longpress-ready').forEach(el => el.classList.remove('longpress-ready'));
+  activeDragGrid().style.touchAction = '';
 
   if (longPressReady && isDragging && dragEnd) {
     openDragSheet();
@@ -1859,16 +1944,21 @@ function getDragRange() {
   return result;
 }
 
+// 지금 보이는 기록 타임라인 (계획 보기 ON이면 2단 그리드, OFF면 기본 그리드)
+function activeDragGrid() { return window._dragGrid || document.getElementById('tlGrid'); }
+
 function highlightDrag() {
   clearDragHighlight();
+  const grid = activeDragGrid();
   getDragRange().forEach(({ h, s }) => {
-    const slot = document.querySelector(`.tl-slot[data-hour="${h}"][data-slot="${s}"]`);
+    const slot = grid.querySelector(`.tl-slot[data-hour="${h}"][data-slot="${s}"]`);
     if (slot) slot.classList.add('drag-over');
   });
 }
 
 function clearDragHighlight() {
-  document.querySelectorAll('.tl-slot.drag-over').forEach(el => el.classList.remove('drag-over'));
+  document.querySelectorAll('#tlGrid .tl-slot.drag-over, #tlGridDualPlan .tl-slot.drag-over')
+    .forEach(el => el.classList.remove('drag-over'));
 }
 
 function openDragSheet() {
@@ -1885,41 +1975,48 @@ function openDragSheet() {
   document.getElementById('dragSheetRange').textContent =
     `${startLabel} — ${endLabel} (${range.length * SLOT_MIN}분)`;
 
+  openCatSheet('record');
+}
+
+/* 드래그 시트는 기록/계획이 함께 써요. 지금 어느 쪽 시트인지 dragSheetMode로 구분 */
+let dragSheetMode = null; // 'record' | 'plan' | null
+
+function openCatSheet(mode) {
+  dragSheetMode = mode;
   const catGrid = document.getElementById('dragCatGrid');
-  catGrid.innerHTML = state.categories.map(c => `
-    <button class="cat-btn" data-catid="${c.id}" style="padding-left:14px;">
-      <span style="position:absolute;left:0;top:0;bottom:0;width:3px;background:${c.color};border-radius:7px 0 0 7px;"></span>
-      ${c.name}
-    </button>
-  `).join('');
+  catGrid.innerHTML = catButtonsHTML();
   catGrid.querySelectorAll('.cat-btn').forEach(btn => {
     btn.addEventListener('click', () => {
-      fillDragRange(pendingDragRange, Number(btn.dataset.catid));
+      const id = catIdOf(btn);
+      if (id === undefined) return;
+      if (dragSheetMode === 'plan') fillPlanDragRange(planPendingRange, id);
+      else fillDragRange(pendingDragRange, id);
       closeDragSheet();
     });
   });
-
   document.getElementById('dragCatModal').classList.add('open');
 }
 
 function closeDragSheet() {
   document.getElementById('dragCatModal').classList.remove('open');
   pendingDragRange = [];
+  planPendingRange = [];
+  dragSheetMode = null;
 }
 
 document.getElementById('dragSheetCancel').addEventListener('click', closeDragSheet);
 document.getElementById('dragSheetErase').addEventListener('click', () => {
-  const range = pendingDragRange;
-  if (!state.timeline[state.selectedDate]) { closeDragSheet(); return; }
-  const tl = state.timeline[state.selectedDate];
+  const isPlan = dragSheetMode === 'plan';
+  const range = isPlan ? planPendingRange : pendingDragRange;
+  const store = isPlan ? state.planTimeline : state.timeline;
+  const tl = store[state.selectedDate];
+  if (!tl || range.length === 0) { closeDragSheet(); return; }
   range.forEach(({ h, s }) => { delete tl[tlKey(h, s)]; });
   save();
-  renderTimeline();
-  renderBars();
-  renderSelectedPanel();
-  renderCalendar();
+  if (isPlan) { renderPlanTimeline(); renderPlanSelectedPanel(); }
+  else { renderTimeline(); renderBars(); renderSelectedPanel(); renderCalendar(); renderReport(); }
   closeDragSheet();
-  showToast(`${range.length * SLOT_MIN}분 삭제됨`);
+  showToast(`${isPlan ? '계획 · ' : ''}${range.length * SLOT_MIN}분 삭제됨`);
 });
 document.getElementById('dragCatModal').addEventListener('click', e => {
   if (e.target === document.getElementById('dragCatModal')) closeDragSheet();
@@ -1936,6 +2033,7 @@ function fillDragRange(range, catId) {
   renderBars();
   renderSelectedPanel();
   renderCalendar();
+  renderReport();
   const cat = getCat(catId);
   showToast(`${cat?.name} · ${range.length * SLOT_MIN}분 기록됨`);
 }
@@ -1966,18 +2064,37 @@ function renderColorPicker(wrapperId = 'colorPicker', selected = null, onSelect 
 document.getElementById('addCatBtn').addEventListener('click', () => {
   const nameEl = document.getElementById('newCatName');
   const name = nameEl.value.trim();
-  if (!name) return;
-  state.categories.push({ id: Date.now(), name, color: state.selectedColor });
+  if (!name) { showToast('이름을 입력해주세요'); return; }
+  if (state.categories.some(c => c.name === name)) { showToast('이미 있는 이름이에요'); return; }
+  let id = Date.now();
+  while (getCat(id)) id++;
+  state.categories.push({ id, name, color: state.selectedColor });
   save();
   nameEl.value = '';
+  state.selectedColor = nextFreeColor();   // 다음 카테고리는 아직 안 쓴 색으로
   renderColorPicker();
-  renderCatManageList();
-  renderSelectedPanel();
+  renderCategoryViews();
   showToast(`"${name}" 추가됨!`);
 });
 document.getElementById('newCatName').addEventListener('keydown', e => {
   if (e.key === 'Enter') document.getElementById('addCatBtn').click();
 });
+
+/* ── 카테고리가 바뀌면(추가·수정·삭제) 보이는 화면을 모두 다시 그리기 ── */
+function renderCategoryViews() {
+  renderCatManageList();
+  renderBars();
+  renderTimeline();
+  renderSelectedPanel();
+  renderCalendar();
+  renderReport();
+  if (planMode === 'plan') {
+    renderPlanGoalList();
+    renderPlanAchieve();
+    renderPlanTimeline();
+    renderPlanSelectedPanel();
+  }
+}
 
 /* ── 카테고리 목록 ── */
 function renderCatManageList() {
@@ -1988,18 +2105,18 @@ function renderCatManageList() {
   }
   list.innerHTML = state.categories.map(c => `
     <div class="cat-list-item">
-      <div class="cat-list-dot" style="background:${c.color}"></div>
-      <span class="cat-list-name">${c.name}</span>
+      <div class="cat-list-dot" style="background:${esc(c.color)}"></div>
+      <span class="cat-list-name" title="${esc(c.name)}">${esc(c.name)}</span>
       <div class="cat-list-actions">
-        <button class="icon-btn" data-edit="${c.id}">✏️</button>
-        <button class="icon-btn danger" data-del="${c.id}">🗑</button>
+        <button class="icon-btn" data-edit="${esc(c.id)}">✏️</button>
+        <button class="icon-btn danger" data-del="${esc(c.id)}">🗑</button>
       </div>
     </div>
   `).join('');
   list.querySelectorAll('[data-edit]').forEach(btn =>
-    btn.addEventListener('click', () => openEditModal(Number(btn.dataset.edit))));
+    btn.addEventListener('click', () => openEditModal(getCat(btn.dataset.edit)?.id)));
   list.querySelectorAll('[data-del]').forEach(btn =>
-    btn.addEventListener('click', () => openDeleteModal(Number(btn.dataset.del))));
+    btn.addEventListener('click', () => openDeleteModal(getCat(btn.dataset.del)?.id)));
 }
 
 /* ── 수정 모달 ── */
@@ -2015,18 +2132,19 @@ function openEditModal(catId) {
 }
 document.getElementById('editConfirm').addEventListener('click', () => {
   const name = document.getElementById('editName').value.trim();
-  if (!name) return;
+  if (!name) { showToast('이름을 입력해주세요'); return; }
   const cat = getCat(editingId);
-  if (!cat) return;
+  if (!cat) { document.getElementById('editModal').classList.remove('open'); return; }
+  if (state.categories.some(c => c !== cat && c.name === name)) { showToast('이미 있는 이름이에요'); return; }
   cat.name = name;
   cat.color = editSelectedColor;
   save();
   document.getElementById('editModal').classList.remove('open');
-  renderCatManageList();
-  renderTimeline();
-  renderSelectedPanel();
-  renderBars();
+  renderCategoryViews();
   showToast('수정됨 ✓');
+});
+document.getElementById('editName').addEventListener('keydown', e => {
+  if (e.key === 'Enter') document.getElementById('editConfirm').click();
 });
 document.getElementById('editCancel').addEventListener('click', () =>
   document.getElementById('editModal').classList.remove('open'));
@@ -2045,18 +2163,22 @@ function openDeleteModal(catId) {
   document.getElementById('deleteModal').classList.add('open');
 }
 document.getElementById('deleteConfirm').addEventListener('click', () => {
-  state.categories = state.categories.filter(c => c.id !== deletingId);
-  Object.keys(state.timeline).forEach(date => {
-    Object.keys(state.timeline[date]).forEach(key => {
-      if (state.timeline[date][key] === deletingId) delete state.timeline[date][key];
+  if (deletingId === null || deletingId === undefined) return;
+  const delKey = String(deletingId);
+  state.categories = state.categories.filter(c => String(c.id) !== delKey);
+  // 기록 · 계획 · 목표에서 모두 정리 (계획에 남으면 빈칸처럼 보이는데 채워지지 않았어요)
+  [state.timeline, state.planTimeline].forEach(store => {
+    Object.keys(store).forEach(date => {
+      Object.keys(store[date]).forEach(key => {
+        if (String(store[date][key]) === delKey) delete store[date][key];
+      });
     });
   });
+  ['day','week','month'].forEach(u => { if (state.goals[u]) delete state.goals[u][delKey]; });
+  deletingId = null;
   save();
   document.getElementById('deleteModal').classList.remove('open');
-  renderCatManageList();
-  renderTimeline();
-  renderSelectedPanel();
-  renderBars();
+  renderCategoryViews();
   showToast('삭제됨');
 });
 document.getElementById('deleteCancel').addEventListener('click', () =>
@@ -2082,8 +2204,10 @@ document.getElementById('nextMonth').addEventListener('click', () => {
 let memoTimer;
 document.getElementById('memoArea').addEventListener('input', e => {
   clearTimeout(memoTimer);
+  const memoDate = state.selectedDate;   // 입력한 날짜에 저장 (저장 전에 날짜를 바꿔도 섞이지 않게)
+  const memoVal = e.target.value;
   memoTimer = setTimeout(() => {
-    state.memos[state.selectedDate] = e.target.value;
+    state.memos[memoDate] = memoVal;
     save();
     renderCalendar();
     showToast('저장됨 ✓');
@@ -2153,7 +2277,7 @@ function renderReport() {
     ? '<div class="empty-state" style="padding:16px 0">이 기간엔 기록이 없어요</div>'
     : active.map(c => `
         <div class="bar-row">
-          <div class="bar-label" title="${c.name}">${c.name}</div>
+          <div class="bar-label" title="${esc(c.name)}">${esc(c.name)}</div>
           <div class="bar-track">
             <div class="bar-fill" style="width:${(c.min/maxMin)*100}%;background:${c.color}"></div>
           </div>
@@ -2258,6 +2382,7 @@ function init() {
   const now = new Date();
   state.calYear = now.getFullYear();
   state.calMonth = now.getMonth();
+  state.selectedColor = nextFreeColor();
   renderColorPicker();
   renderCatManageList();
   const today = todayStr();
@@ -2320,9 +2445,9 @@ function renderPlanGoalList() {
   list.innerHTML = state.categories.map(c => `
     <div class="plan-goal-row">
       <div class="plan-goal-dot" style="background:${c.color}"></div>
-      <div class="plan-goal-name">${c.name}</div>
+      <div class="plan-goal-name" title="${esc(c.name)}">${esc(c.name)}</div>
       <input class="plan-goal-input" type="number" min="0" max="999" step="0.5"
-        data-catid="${c.id}"
+        data-catid="${esc(c.id)}"
         value="${goals[c.id] ?? ''}"
         placeholder="0">
       <span class="plan-goal-unit">${unitLabel}</span>
@@ -2331,7 +2456,8 @@ function renderPlanGoalList() {
 
   list.querySelectorAll('.plan-goal-input').forEach(inp => {
     inp.addEventListener('change', () => {
-      const catId = Number(inp.dataset.catid);
+      const catId = getCat(inp.dataset.catid)?.id;
+      if (catId === undefined) return;
       const val = parseFloat(inp.value);
       if (!state.goals[planUnit]) state.goals[planUnit] = {};
       if (isNaN(val) || val <= 0) {
@@ -2385,7 +2511,8 @@ function getPlanAchieveData() {
 
 function renderPlanAchieve() {
   const data = getPlanAchieveData();
-  const label = { day: '오늘 · 일간 달성률', week: '이번 주 · 주간 달성률', month: '이번 달 · 월간 달성률' }[planUnit];
+  const dayLabel = state.selectedDate === todayStr() ? '오늘' : fmtDateLabel(state.selectedDate);
+  const label = { day: `${dayLabel} · 일간 달성률`, week: '이번 주 · 주간 달성률', month: '이번 달 · 월간 달성률' }[planUnit];
   document.getElementById('planAchieveLabel').textContent = label;
 
   const wrap = document.getElementById('planAchieveBars');
@@ -2400,7 +2527,7 @@ function renderPlanAchieve() {
     const goalStr = fmtMin(c.goalMin);
     return `
       <div class="bar-row">
-        <div class="bar-label" title="${c.name}">${c.name}</div>
+        <div class="bar-label" title="${esc(c.name)}">${esc(c.name)}</div>
         <div class="achieve-bar-track" style="height:20px;">
           <div class="achieve-bar-fill" style="width:${fillW}%;background:${c.color};height:100%;"></div>
           <div style="position:absolute;inset:0;display:flex;align-items:center;padding:0 7px;justify-content:space-between;pointer-events:none;">
@@ -2460,7 +2587,7 @@ function renderPlanTimeline() {
   const usedIds = [...new Set(Object.values(tl2))];
   legend.innerHTML = usedIds.map(id => {
     const c = getCat(id);
-    return c ? `<div class="legend-item"><div class="legend-dot" style="background:${c.color}"></div><span>${c.name}</span></div>` : '';
+    return c ? `<div class="legend-item"><div class="legend-dot" style="background:${c.color}"></div><span>${esc(c.name)}</span></div>` : '';
   }).join('');
 
   setupPlanDrag();
@@ -2494,14 +2621,9 @@ function renderPlanSelectedPanel() {
   }
 
   const catGrid = document.getElementById('planCatGrid');
-  catGrid.innerHTML = state.categories.map(c => `
-    <button class="cat-btn" data-catid="${c.id}" style="padding-left:14px;">
-      <span style="position:absolute;left:0;top:0;bottom:0;width:3px;background:${c.color};border-radius:7px 0 0 7px;"></span>
-      ${c.name}
-    </button>
-  `).join('');
+  catGrid.innerHTML = catButtonsHTML();
   catGrid.querySelectorAll('.cat-btn').forEach(btn => {
-    btn.addEventListener('click', () => fillPlanSlot(h, Number(btn.dataset.catid)));
+    btn.addEventListener('click', () => { const id = catIdOf(btn); if (id !== undefined) fillPlanSlot(h, id); });
   });
 }
 
@@ -2536,6 +2658,8 @@ function fillPlanSlot(hour, catId) {
       renderPlanSelectedPanel();
       const cat = getCat(catId);
       showToast(`→ ${String(nextHour).padStart(2,'0')}시로 이동 · ${cat?.name} +${SLOT_MIN}m`);
+    } else {
+      showToast('다음 시간대도 꽉 찼어요');
     }
   }
 }
@@ -2669,44 +2793,7 @@ function openPlanDragSheet() {
   const endLabel = `${String(endH).padStart(2,'0')}:${endM}`;
   document.getElementById('dragSheetRange').textContent =
     `계획 · ${startLabel} — ${endLabel} (${range.length * SLOT_MIN}분)`;
-  const catGrid = document.getElementById('dragCatGrid');
-  catGrid.innerHTML = state.categories.map(c => `
-    <button class="cat-btn" data-catid="${c.id}" style="padding-left:14px;">
-      <span style="position:absolute;left:0;top:0;bottom:0;width:3px;background:${c.color};border-radius:7px 0 0 7px;"></span>
-      ${c.name}
-    </button>
-  `).join('');
-  catGrid.querySelectorAll('.cat-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      fillPlanDragRange(planPendingRange, Number(btn.dataset.catid));
-      closePlanDragSheet();
-    });
-  });
-  // 지우기 버튼 교체
-  const eraseBtn = document.getElementById('dragSheetErase');
-  eraseBtn.onclick = () => {
-    if (!state.planTimeline[state.selectedDate]) { closePlanDragSheet(); return; }
-    const tl = state.planTimeline[state.selectedDate];
-    planPendingRange.forEach(({ h, s }) => { delete tl[tlKey(h, s)]; });
-    save(); renderPlanTimeline(); closePlanDragSheet();
-    showToast(`${planPendingRange.length * SLOT_MIN}분 삭제됨`);
-  };
-  document.getElementById('dragCatModal').classList.add('open');
-}
-function closePlanDragSheet() {
-  document.getElementById('dragCatModal').classList.remove('open');
-  planPendingRange = [];
-  // 지우기 버튼 원상복구
-  document.getElementById('dragSheetErase').onclick = null;
-  document.getElementById('dragSheetErase').addEventListener('click', () => {
-    const range = pendingDragRange;
-    if (!state.timeline[state.selectedDate]) { closeDragSheet(); return; }
-    const tl = state.timeline[state.selectedDate];
-    range.forEach(({ h, s }) => { delete tl[tlKey(h, s)]; });
-    save(); renderTimeline(); renderBars(); renderSelectedPanel(); renderCalendar();
-    closeDragSheet();
-    showToast(`${range.length * SLOT_MIN}분 삭제됨`);
-  });
+  openCatSheet('plan');
 }
 function fillPlanDragRange(range, catId) {
   if (!state.planTimeline[state.selectedDate]) state.planTimeline[state.selectedDate] = {};
