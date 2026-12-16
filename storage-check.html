@@ -22,25 +22,52 @@
 <div class="box"><div>저장 테스트</div><div class="big" id="test">확인 중…</div></div>
 <div class="box"><div>이 주소의 앱들이 쓰는 저장 공간 (localStorage)</div><div class="big" id="total"></div></div>
 <div class="box"><div>폰 브라우저 저장 공간 (전체)</div><div id="estimate">확인 중…</div></div>
-<div class="box"><div>항목별 크기 (큰 것부터)</div><table id="list"></table></div>
+<div class="box" id="cleanBox" style="display:none">
+  <div>베이킹 일지가 남긴 필요 없는 동기화 기록</div>
+  <div class="big" id="junkInfo"></div>
+  <p>베이킹 기록 자체가 아니라, 클라우드에 보낼 때마다 남은 꼬리표예요. 지워도 빵 기록과 사진은 그대로예요. 베이킹 일지 앱을 닫은 뒤에 눌러주세요.</p>
+  <button id="cleanBtn" style="width:100%;padding:12px;border:none;border-radius:10px;background:#2A2622;color:#fff;font-size:0.95rem">필요 없는 동기화 기록 지우기</button>
+</div>
+<div class="box"><div>항목별 크기 (큰 것부터, 동기화 기록은 하나로 묶음)</div><table id="list"></table></div>
 <script>
 function kb(chars) { return (chars * 2 / 1024).toFixed(1) + ' KB'; }
-const rows = [];
-let total = 0;
-try {
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    const v = localStorage.getItem(k) || '';
-    const size = k.length + v.length;
-    total += size;
-    rows.push([k, size]);
-  }
-} catch (e) { rows.push(['읽기 실패: ' + e.name, 0]); }
+const JUNK = 'firestore_mutations_';
+let rows = [];
+let total = 0, junkCount = 0, junkSize = 0;
+function scan() {
+  rows = []; total = 0; junkCount = 0; junkSize = 0;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      const v = localStorage.getItem(k) || '';
+      const size = k.length + v.length;
+      total += size;
+      if (k.startsWith(JUNK)) { junkCount++; junkSize += size; continue; }
+      rows.push([k, size]);
+    }
+  } catch (e) { rows.push(['읽기 실패: ' + e.name, 0]); }
+  if (junkCount) rows.push(['베이킹 일지 동기화 기록 ' + junkCount + '개', junkSize]);
+}
+scan();
 rows.sort((a, b) => b[1] - a[1]);
+function show() {
 document.getElementById('total').textContent = kb(total) + ' · ' + rows.length + '개 항목';
 document.getElementById('list').innerHTML = rows.map(([k, s]) =>
   `<tr><td>${k.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}</td><td class="n">${kb(s)}</td></tr>`).join('');
+document.getElementById('cleanBox').style.display = junkCount ? '' : 'none';
+document.getElementById('junkInfo').textContent = junkCount + '개 · ' + kb(junkSize);
+}
+show();
+document.getElementById('cleanBtn').addEventListener('click', () => {
+  if (!confirm('베이킹 일지의 동기화 기록 ' + junkCount + '개를 지울까요? 빵 기록과 사진은 지워지지 않아요.')) return;
+  const keys = [];
+  for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith(JUNK)) keys.push(k); }
+  keys.forEach(k => localStorage.removeItem(k));
+  scan(); show(); test();
+  alert(keys.length + '개를 지웠어요.');
+});
 
+function test() {
 const t = document.getElementById('test');
 try {
   localStorage.setItem('__storage_check__', 'x'.repeat(1000));
@@ -49,6 +76,8 @@ try {
 } catch (e) {
   t.textContent = '저장 안 돼요 (' + e.name + ')'; t.className = 'big bad';
 }
+}
+test();
 
 if (navigator.storage && navigator.storage.estimate) {
   navigator.storage.estimate().then(({ usage, quota }) => {
