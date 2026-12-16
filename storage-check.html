@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>저장 공간 확인</title>
+<style>
+  body { font-family: -apple-system, 'Noto Sans KR', sans-serif; background:#F7F4EF; color:#2A2622; margin:0; padding:20px; }
+  h1 { font-size:1.1rem; margin:0 0 4px; }
+  p { font-size:0.85rem; color:#6B645C; margin:4px 0 14px; line-height:1.5; }
+  .box { background:#fff; border-radius:12px; padding:14px; margin-bottom:12px; }
+  .big { font-size:1.4rem; font-weight:700; }
+  .ok { color:#3C8D5A; } .bad { color:#C9483A; }
+  table { width:100%; border-collapse:collapse; font-size:0.8rem; }
+  td { padding:6px 4px; border-bottom:1px solid #EEE8E0; word-break:break-all; }
+  td.n { text-align:right; white-space:nowrap; font-family:monospace; }
+</style>
+</head>
+<body>
+<h1>저장 공간 확인</h1>
+<p>이 페이지는 읽기만 해요. 아무것도 지우거나 바꾸지 않아요.<br>이 화면을 캡처해서 Claude에게 보내주세요.</p>
+<div class="box"><div>저장 테스트</div><div class="big" id="test">확인 중…</div></div>
+<div class="box"><div>이 주소의 앱들이 쓰는 저장 공간 (localStorage)</div><div class="big" id="total"></div></div>
+<div class="box"><div>폰 브라우저 저장 공간 (전체)</div><div id="estimate">확인 중…</div></div>
+<div class="box"><div>항목별 크기 (큰 것부터)</div><table id="list"></table></div>
+<script>
+function kb(chars) { return (chars * 2 / 1024).toFixed(1) + ' KB'; }
+const rows = [];
+let total = 0;
+try {
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    const v = localStorage.getItem(k) || '';
+    const size = k.length + v.length;
+    total += size;
+    rows.push([k, size]);
+  }
+} catch (e) { rows.push(['읽기 실패: ' + e.name, 0]); }
+rows.sort((a, b) => b[1] - a[1]);
+document.getElementById('total').textContent = kb(total) + ' · ' + rows.length + '개 항목';
+document.getElementById('list').innerHTML = rows.map(([k, s]) =>
+  `<tr><td>${k.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}</td><td class="n">${kb(s)}</td></tr>`).join('');
+
+const t = document.getElementById('test');
+try {
+  localStorage.setItem('__storage_check__', 'x'.repeat(1000));
+  localStorage.removeItem('__storage_check__');
+  t.textContent = '저장 잘 돼요'; t.className = 'big ok';
+} catch (e) {
+  t.textContent = '저장 안 돼요 (' + e.name + ')'; t.className = 'big bad';
+}
+
+if (navigator.storage && navigator.storage.estimate) {
+  navigator.storage.estimate().then(({ usage, quota }) => {
+    document.getElementById('estimate').textContent =
+      (usage / 1048576).toFixed(1) + ' MB 사용 / ' + (quota / 1048576).toFixed(0) + ' MB 가능';
+  }).catch(() => { document.getElementById('estimate').textContent = '확인할 수 없어요'; });
+} else {
+  document.getElementById('estimate').textContent = '이 브라우저에서는 확인할 수 없어요';
+}
+</script>
+</body>
+</html>
